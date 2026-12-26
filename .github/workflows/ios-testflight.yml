@@ -9,7 +9,7 @@
 # The split that does work, and is better anyway:
 #
 #   Unity -> Xcode project      on the DEV MACHINE, where the licence is already active
-#   archive + sign + upload     here, on macos-latest, which is the only place xcodebuild exists
+#   archive + sign + upload     here, on a macOS runner, which is the only place xcodebuild exists
 #
 # That also removes licence activation — historically the most fragile step in this pipeline —
 # from CI entirely, and drops the secret count from 7 to 4.
@@ -61,11 +61,29 @@ on:
         description: 'What testers see in TestFlight'
         required: false
         default: 'Rushhouse build'
+      upload:
+        description: 'false = a trial: build, sign and verify, but send nothing to App Store Connect'
+        required: false
+        default: 'true'
+      runner:
+        description: 'Runner image. xcode-27 carries the iOS 27 SDK, which Apple requires from April 2027 (ITMS-90725)'
+        required: false
+        default: 'xcode-27'
+      xcode_app:
+        description: 'Xcode to select (an /Applications name). Pinned to a release, the one Duskhold ships with'
+        required: false
+        default: 'Xcode_27.1.app'
+      min_ios:
+        description: 'IPHONEOS_DEPLOYMENT_TARGET for every target, pods included. Xcode 27.1 builds nothing below 15.0'
+        required: false
+        default: '15.0'
 
 jobs:
   archive:
     name: Archive, sign, upload to TestFlight
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    # A failed TRIAL must not mail the owner "run failed". Read the trial's own last line, not the run's colour.
+    continue-on-error: ${{ inputs.upload == 'false' }}
     permissions:
       contents: read          # gh release download needs this and nothing more
     steps:
@@ -172,14 +190,27 @@ jobs:
       # required the iOS 26 SDK since 2026-04-28 and CHECKS IT AT UPLOAD — archive and export both
       # succeed, then App Store Connect returns a 409 about the SDK. Print the SDK so the log
       # answers "what was this built with" without anyone guessing.
-      - name: Select the newest Xcode
+      #
+      # From April 2027 the floor is the iOS 27 SDK, and until then every upload below it mails the
+      # owner ITMS-90725 (builds 26 and 27 both did). So the version is pinned, and an older SDK stops
+      # the job here instead of reaching Apple.
+      - name: Select Xcode
         run: |
           ls -d /Applications/Xcode*.app
-          NEWEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          WANT="/Applications/${{ inputs.xcode_app }}"
+          if [ -n "${{ inputs.xcode_app }}" ] && [ -d "$WANT" ]; then
+            NEWEST="$WANT"
+          else
+            echo "::warning::${{ inputs.xcode_app }} is not on this runner - taking the newest Xcode"
+            NEWEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          fi
           echo "selecting $NEWEST"
           sudo xcode-select -s "$NEWEST/Contents/Developer"
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iphoneos SDK $SDK"
+          [ "${SDK%%.*}" -ge 27 ] || { echo "::error::iOS SDK $SDK is below 27 - Apple would answer with ITMS-90725"; exit 1; }
 
       # `secrets` is NOT a valid context inside `if:` — writing `if: secrets.X != ''` does not
       # evaluate false, it makes the YAML invalid and the run reports zero jobs with no error.
@@ -249,6 +280,7 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/Rushhouse.xcarchive" \
+            ${{ inputs.min_ios && format('IPHONEOS_DEPLOYMENT_TARGET={0}', inputs.min_ios) || '' }} \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             archive
 
@@ -385,8 +417,12 @@ jobs:
           [ "$fail" = "0" ] \
             || { echo "::error::A nested bundle is unsigned or invalidly signed — Apple rejects this with 90035, see the per-framework list above"; exit 1; }
 
+      - name: Trial result
+        if: steps.keys.outputs.signed == 'true' && inputs.upload == 'false'
+        run: echo "TRIAL PASS - built, signed and verified with SDK $(xcrun --sdk iphoneos --show-sdk-version); nothing was uploaded"
+
       - name: Upload to TestFlight
-        if: steps.keys.outputs.signed == 'true'
+        if: steps.keys.outputs.signed == 'true' && inputs.upload != 'false'
         run: |
           # altool's NOTARIZATION was removed in 2023 — that is what "altool is deprecated" refers
           # to. --upload-app for App Store submissions still works.
